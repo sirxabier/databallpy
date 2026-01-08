@@ -1,5 +1,6 @@
 import pandas as pd
 
+from databallpy.data_parsers.metadata import Metadata
 from databallpy.events import DribbleEvent, PassEvent, ShotEvent, TackleEvent
 
 
@@ -120,3 +121,183 @@ def create_event_attributes_dataframe(
         attr: [getattr(event, attr) for event in events.values()] for attr in attributes
     }
     return pd.DataFrame(res_dict)
+
+
+def _add_starter_information(
+    metadata: Metadata,
+    tracking_data: pd.DataFrame | None = None,
+    event_data: pd.DataFrame | None = None,
+) -> Metadata:
+    """Function to add starter information to metadata when not provided by the data source.
+
+    This function will only add starter information when it's missing (all None or all False).
+    It prioritizes tracking data if available, otherwise uses event data.
+
+    Args:
+        metadata (Metadata): The metadata object containing player information
+        tracking_data (pd.DataFrame | None): Optional tracking data to determine starters
+            from first 22 players (11 per team) with non-null data. Defaults to None.
+        event_data (pd.DataFrame | None): Optional event data to determine starters
+            from substitute events and player participation. Defaults to None.
+
+    Returns:
+        Metadata: Updated metadata with starter information added
+    """
+    # Check if starter information already exists and has meaningful values
+    # Assume no starters if all are set to False (metadata validator ensures column exists)
+    home_has_starters = (
+        "starter" in metadata.home_players.columns
+        and metadata.home_players["starter"].notna().any()
+        and metadata.home_players["starter"].any()
+    )
+    away_has_starters = (
+        "starter" in metadata.away_players.columns
+        and metadata.away_players["starter"].notna().any()
+        and metadata.away_players["starter"].any()
+    )
+
+    if home_has_starters and away_has_starters:
+        # Starter information already exists for both teams, no need to add
+        return metadata
+
+    # Try to use tracking data first
+    if tracking_data is not None and not tracking_data.empty:
+        _add_starters_from_tracking_data(metadata, tracking_data)
+    elif event_data is not None and not event_data.empty:
+        _add_starters_from_event_data(metadata, event_data)
+
+    return metadata
+
+
+def _add_starters_from_tracking_data(
+    metadata: Metadata, tracking_data: pd.DataFrame
+) -> None:
+    """Add starter information based on tracking data.
+
+    Identifies the first 22 players (11 from each team) that have non-null tracking data
+    in the first 5 minutes of the game. Sometimes tracking data capture starts before
+    players are visible in the data.
+
+    Args:
+        metadata (Metadata): The metadata object to update
+        tracking_data (pd.DataFrame): The tracking data
+    """
+    # Get the first frame of the first period
+    first_period = metadata.periods_frames[metadata.periods_frames["period_id"] == 1]
+    if first_period.empty or "start_frame" not in first_period.columns:
+        return
+
+    start_frame = first_period["start_frame"].iloc[0]
+
+    # Calculate frame limit for first 5 minutes
+    # Assuming frame_rate is frames per second
+    frames_per_5_min = int(metadata.frame_rate * 5 * 60)
+    end_frame = start_frame + frames_per_5_min
+
+    # Get tracking data for the first 5 minutes
+    first_5_min_data = tracking_data[
+        (tracking_data["frame"] >= start_frame) & (tracking_data["frame"] <= end_frame)
+    ]
+
+    if first_5_min_data.empty:
+        # Fallback to first frame available
+        first_5_min_data = tracking_data.iloc[[0]]
+
+    # Get all player columns (those ending with _x)
+    player_x_cols = [col for col in tracking_data.columns if col.endswith("_x")]
+
+    # Separate home and away players
+    home_cols = [col for col in player_x_cols if col.startswith("home_")]
+    away_cols = [col for col in player_x_cols if col.startswith("away_")]
+
+    # Find players with non-null data in the first 5 minutes
+    # A player is a starter if they have at least one non-null position in the first 5 minutes
+    home_starters = []
+    away_starters = []
+
+    for col in home_cols:
+        # Check if player has any non-null data in the first 5 minutes
+        if first_5_min_data[col].notna().any():
+            shirt_num = int(col.split("_")[1])
+            home_starters.append(shirt_num)
+
+    for col in away_cols:
+        # Check if player has any non-null data in the first 5 minutes
+        if first_5_min_data[col].notna().any():
+            shirt_num = int(col.split("_")[1])
+            away_starters.append(shirt_num)
+
+    # Limit to 11 players per team (in case more than 11 have data)
+    home_starters = home_starters[:11]
+    away_starters = away_starters[:11]
+
+    # Update metadata with starter information
+    metadata.home_players["starter"] = metadata.home_players["shirt_num"].isin(
+        home_starters
+    )
+    metadata.away_players["starter"] = metadata.away_players["shirt_num"].isin(
+        away_starters
+    )
+
+
+def _add_starters_from_event_data(metadata: Metadata, event_data: pd.DataFrame) -> None:
+    """Add starter information based on event data.
+
+    Uses substitute events to determine starters. A player is a starter if they
+    performed an event before the first substitute event.
+
+    Args:
+        metadata (Metadata): The metadata object to update
+        event_data (pd.DataFrame): The event data
+    """
+    if event_data.empty or "databallpy_event" not in event_data.columns:
+        return
+
+    # Find substitute events (assuming they are marked in some way)
+    # Look for substitute/substitution related event types in original_event column
+    if "original_event" not in event_data.columns:
+        return
+
+    substitute_mask = (
+        event_data["original_event"]
+        .str.lower()
+        .str.contains("substitut", case=False, na=False)
+    )
+    substitute_events = event_data[substitute_mask].sort_values("event_id")
+
+    # Get all player IDs that participated in events
+    participating_players = list(event_data["player_id"].dropna().unique())
+
+    # If there are no substitute events, assume first 11 players per team are starters
+    if substitute_events.empty:
+        # Get first 11 home players and first 11 away players that participated
+        home_participating = [
+            pid
+            for pid in participating_players
+            if pid in metadata.home_players["id"].values
+        ][:11]
+        away_participating = [
+            pid
+            for pid in participating_players
+            if pid in metadata.away_players["id"].values
+        ][:11]
+
+        metadata.home_players["starter"] = metadata.home_players["id"].isin(
+            home_participating
+        )
+        metadata.away_players["starter"] = metadata.away_players["id"].isin(
+            away_participating
+        )
+        return
+
+    # Get the event_id of the first substitute
+    first_sub_event_id = substitute_events["event_id"].iloc[0]
+
+    # Players who performed events before the first substitute are starters
+    # This is the primary and most reliable method
+    events_before_first_sub = event_data[event_data["event_id"] < first_sub_event_id]
+    all_starters = set(events_before_first_sub["player_id"].dropna().unique())
+
+    # Update metadata
+    metadata.home_players["starter"] = metadata.home_players["id"].isin(all_starters)
+    metadata.away_players["starter"] = metadata.away_players["id"].isin(all_starters)
